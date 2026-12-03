@@ -3,11 +3,20 @@
 import unittest
 
 from app.ptp import (
+    CONTROL_DELAY_REQ,
+    CONTROL_DELAY_RESP,
+    CONTROL_FOLLOW_UP,
     CORRECTION_SCALE,
+    DELAY_REQ_LEN,
+    DELAY_RESP_LEN,
+    MSG_DELAY_REQ,
+    MSG_DELAY_RESP,
     MSG_FOLLOW_UP,
     MSG_SYNC,
     PairKey,
     PtpError,
+    build_delay_req,
+    build_delay_resp,
     build_follow_up,
     build_sync,
     clock_id_from_hex,
@@ -91,6 +100,76 @@ class CodecTests(unittest.TestCase):
             parse_message(b"short")
         with self.assertRaises(PtpError):
             parse_message(b"\x00\x01" + b"\x00" * 42)  # version 1
+
+    # --------------------------------------------------- Delay_Req / Delay_Resp
+    def test_delay_req_layout(self) -> None:
+        frame = build_delay_req(domain=5, sequence_id=77, clock_id=bytes.fromhex("020000fffe000002"),
+                                source_port=3)
+        self.assertEqual(len(frame), DELAY_REQ_LEN)
+        self.assertEqual(frame[0] & 0x0F, MSG_DELAY_REQ)
+        self.assertEqual(frame[1], 2)
+        self.assertEqual(int.from_bytes(frame[2:4], "big"), DELAY_REQ_LEN)
+        self.assertEqual(frame[4], 5)  # domain
+        self.assertEqual(int.from_bytes(frame[30:32], "big"), 77)  # sequenceId
+        self.assertEqual(frame[32], CONTROL_DELAY_REQ)
+        self.assertEqual(int.from_bytes(frame[6:8], "big"), 0)  # twoStepFlag 置 0
+        self.assertEqual(frame[34:44], b"\x00" * 10)  # 保留体全 0
+        msg = parse_message(frame)
+        self.assertEqual(msg.message_type_name, "Delay_Req")
+        self.assertEqual(msg.clock_id, "020000fffe000002")
+        self.assertEqual(msg.source_port, 3)
+
+    def test_delay_resp_layout_and_request_identity(self) -> None:
+        frame = build_delay_resp(
+            domain=5, sequence_id=77,
+            clock_id=bytes.fromhex("020000fffe000001"), source_port=1,
+            receive_seconds=1_700_000_000, receive_nanos=424242,
+            request_clock_id=bytes.fromhex("020000fffe000002"), request_port=3,
+        )
+        self.assertEqual(len(frame), DELAY_RESP_LEN)
+        self.assertEqual(frame[0] & 0x0F, MSG_DELAY_RESP)
+        self.assertEqual(frame[32], CONTROL_DELAY_RESP)
+        self.assertEqual(int.from_bytes(frame[2:4], "big"), DELAY_RESP_LEN)
+        msg = parse_message(frame)
+        self.assertEqual(msg.message_type_name, "Delay_Resp")
+        self.assertEqual(msg.clock_id, "020000fffe000001")  # 主钟
+        self.assertEqual(msg.origin_seconds, 1_700_000_000)
+        self.assertEqual(msg.origin_nanos, 424242)
+        self.assertEqual(msg.origin_timestamp_ns, 1_700_000_000 * 1_000_000_000 + 424242)
+        # 尾部 requestingPortIdentity 指向发起从钟
+        self.assertEqual(msg.request_clock_id, "020000fffe000002")
+        self.assertEqual(msg.request_port, 3)
+
+    def test_delay_resp_correction_patch(self) -> None:
+        frame = build_delay_resp(
+            domain=0, sequence_id=9,
+            receive_seconds=1_700_000_000, receive_nanos=1,
+            request_clock_id=bytes.fromhex("020000fffe000002"), request_port=1,
+        )
+        msg = parse_message(frame)
+        self.assertEqual(msg.correction_raw, 0)  # 主钟初值 0
+        residence_ns = 8_765_432
+        patched = patch_correction(frame, msg.correction_raw + residence_ns * CORRECTION_SCALE)
+        out = parse_message(patched)
+        self.assertAlmostEqual(out.correction_ns, float(residence_ns), places=3)
+        # 除 correctionField 外字节不变(含时间戳与请求方标识)
+        self.assertEqual(frame[0:8], patched[0:8])
+        self.assertEqual(frame[16:], patched[16:])
+        self.assertEqual(out.request_clock_id, "020000fffe000002")
+
+    def test_delay_resp_short_frame_rejected(self) -> None:
+        frame = build_delay_req(sequence_id=1)
+        # 手动把类型改成 Delay_Resp 但长度不够
+        bad = bytearray(frame)
+        bad[0] = MSG_DELAY_RESP
+        with self.assertRaises(PtpError):
+            parse_message(bytes(bad))
+
+    def test_follow_up_control_unchanged(self) -> None:
+        # 既有正向链路控制字段不回归
+        self.assertEqual(CONTROL_FOLLOW_UP, 0x03)
+        self.assertEqual(build_follow_up(sequence_id=1)[32], 0x03)
+        self.assertEqual(build_sync(sequence_id=1)[32], 0x00)
 
 
 if __name__ == "__main__":

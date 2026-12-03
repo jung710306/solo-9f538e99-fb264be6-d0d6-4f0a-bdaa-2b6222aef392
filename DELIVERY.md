@@ -104,7 +104,7 @@ docker compose --profile test run --rm test     # 容器内跑 16 个单测
 ## 6. 待补项 / 已知限制
 
 1. **容器内实跑待目标环境复验**：本沙箱无 Docker daemon；请在交付环境执行上面的 Compose 命令，并可用 `drill`/`test` profile 一键留证。
-2. **协议范围是演练最小集**：只实现 Sync/Follow_Up（44B）与本场景需要的字段；未实现 Announce、Delay_Req/Delay_Resp、Pdelay 系列、TLV、单播/IPv6、VLAN，也未使用 PTP 标准 UDP 319（事件）/320（通用）分离端口（演练统一 3190，可经 `INGRESS_PORT` 改）。
+2. **协议范围是演练最小集**：实现 Sync/Follow_Up（44B）与反向测距 Delay_Req（44B）/Delay_Resp（54B）及本场景需要的字段；未实现 Announce、Pdelay 系列、TLV、单播/IPv6、VLAN，也未使用 PTP 标准 UDP 319（事件）/320（通用）分离端口（演练统一 3190，可经 `INGRESS_PORT` 改）。Delay_Resp 的请求方关联在本演练里由 TC/主钟按收包 UDP 地址 + 报文内 requestingPortIdentity 双重留档，真实多播环境还需结合端口状态机。
 3. **时间戳为软件单调钟**：驻留用 `time.perf_counter_ns()` 在 UDP 回调/`sendto` 前后测量，反映应用转发与队列延迟（实测亚毫秒~毫秒级抖动），不是网卡硬件时间戳；与真实软件交换机/硬件 TC 的逐端口驻留分布会有差异。
 4. **默认观测拓扑为同进程回环**：两个下游 sink 与 TC 同容器（`127.0.0.1:3301/3302`），保证自洽演练与"实收"可核对；对接真实交换机或独立采集点时，用 `PATH_A_TARGET_HOST/PORT`、`PATH_B_TARGET_HOST/PORT` 指向对端，外部用 `scripts/collector.py`、tcpdump 或 Wireshark 交叉验证（注意 Compose 已发布 3301/3302 UDP）。
 5. **运行态为内存存储**：配对/实收/事件是环形缓存，服务重启清空；持久化只有 `data/events.jsonl` 追加审计。API 无鉴权且默认绑 `0.0.0.0`，仅限隔离演练网络；如需长期运行可加认证与 SQLite/时序库。
@@ -128,3 +128,83 @@ python -m uvicorn app.api:app --host 0.0.0.0 --port 8000
 # 终端 B(可选, 自动断言):
 python scripts/run_scenarios.py
 ```
+
+---
+
+# 交付增补：PTPv2 反向测距链路（Delay_Req / Delay_Resp）
+
+- 日期：2026-12-03
+- 范围：在既有正向双步 TC 演练台上**新增反向测距能力**，正向链路代码与 35 项 E2E、16 项老测试全部保持通过（现共 28 个单测）。
+- 结论：**功能做成并实测通过**——新增 12 个自动化测试（编解码 5 + 反向引擎 7）全绿；反向端到端核验 **24/24 断言通过**；正向端到端 **35/35 复测通过**；服务经 `uvicorn` 实跑、`/docs` 列出 24 个路径。本沙箱仍无 Docker daemon，容器启动命令已在 Compose 编排并通过 YAML 校验，需在目标环境实跑（见下"待补项"）。
+
+## 8. 任务要求与兑现对照
+
+| 要求 | 兑现 | 位置 |
+| --- | --- | --- |
+| A、B 两路样例从钟接 PTPv2 反向测距链路 | 每路一条独立链路，各含 从钟/TC/主钟 4 个真实 UDP 端点（A:3401/3411/3421/3431，B:3402/3422/3432/3442） | `app/reverse.py`、`app/config.py` |
+| 从 /docs 选一路，填序号、超时、主钟本次回包延迟 | `POST /api/reverse/probe`，Pydantic 入参 `path_id/sequence_id/timeout_s/master_reply_delay_ms`，Swagger 可直接试；仪表盘有面板和一键超时演练按钮 | `app/api.py`、`static/index.html` |
+| 从钟沿所选出口经本地 UDP 发 Delay_Req | `ReverseLink.probe` 用每路从钟 socket `sendto` 到该路 TC 南口，发前记墙钟时刻 | `reverse.py` |
+| 透明时钟反向转给主钟 | TC 南口收包记 `t_in`，北口 `sendto` 前记 `t_out`，转发主钟口 | `on_tc_south_datagram` |
+| 主钟用实收时刻填 Delay_Resp 接收时间戳，沿请求 UDP 通道回包 | 主钟收包即存 `time.time_ns()`，按计划延迟后用该值（非回包时刻）构造 54B Delay_Resp，回给发来请求的 TC 北口地址 | `on_master_datagram`/`_master_reply` |
+| TC 把 Delay_Req 入站→发往主钟驻留按 2^-16ns 定点加到 Delay_Resp 原修正，只回发起从钟 | `correction_raw += residence_ns*65536` 后 `patch_correction`，回包目标为记录的 `requester_addr` | `on_tc_north_datagram` |
+| 两路可用相同域/请求端口标识/序号同时探测 | 状态按 `路径→键` 分桶；R2 实测两路同 seq=5202 并发均 ok、零冲突 | `tc_pending`/`slave_pending` |
+| 同路可并发探测不同序号 | R4 实测同路 seq=5401/5402/5403 三路并发全 ok | E2E R4 |
+| 同路同号未结束拒绝新请求 | 从钟直接 **HTTP 409**（`slave_conflict`）；TC 网络侧对在途同键异请求方拒绝计数（`tc_delay_req_rejected`） | `probe`、`on_tc_south_datagram` |
+| 从钟发请求即计时，按时返回回包与补入驻留，未收到报超时 | `asyncio.wait_for(future, timeout_s)`；ok 返回 receiveTimestamp/驻留/HEX，超时返回 `status=timeout` 及耗时 | `probe` |
+| 超时后可立即用原标识序号重试，迟到旧回包不算新探测 | 同请求方同键重试归档上一轮（`tc-retry`，attempt+1）；旧回包到达后 TC 仍转发、从钟按 `主钟 receiveTimestamp < 本轮请求发出时刻(5ms 余量)` 判陈旧丢弃（`slave-stale-drop`），R5 实测 `stale_ignored=1` 且新探测不被污染 | `on_slave_datagram` |
+
+## 9. 实现内容
+
+1. **协议栈扩展（`app/ptp.py`）**：新增 `MSG_DELAY_REQ=0x1`（44B，头+10B 保留体，control=0x01，twoStepFlag=0）、`MSG_DELAY_RESP=0x9`（54B，头+10B receiveTimestamp+10B requestingPortIdentity，control=0x04）；`build_header` 泛化支持四类报文；`parse_message` 解析 Delay_Resp 尾部请求方标识；既有 Sync/Follow_Up 字节布局零回归（老测试全过）。
+2. **反向链路引擎（新文件 `app/reverse.py`，约 560 行）**：
+   - 每路四个 asyncio DatagramEndpoint（从钟南口、TC 南口/北口、主钟口），全部真实 socket 收发；
+   - 从钟侧：在途表 `路径→键→(Future,记录,看门狗)`、探测轮次 attempt、陈旧回包判定、冲突 409、完整探测留档；
+   - TC 侧：在途表 + 历史双端队列（保留超时轮的 requester/residence 供迟到回包匹配）、驻留测量与定点修正、同请求方重试归档/异请求方在途拒绝、陈旧回包仍转发并打标；
+   - 主钟侧：按请求键的回包延迟计划表（`MasterPlanEntry`，可被探测调用或独立 API 登记）、`asyncio.sleep` 精确制造延迟、实收时刻回填；
+   - 14 项计数统计与 12 类审计事件（`slave-*`/`tc-*`/`master-*`），写入既有 `events.jsonl`。
+3. **接入与 API**：`TransparentClock` 生命周期 `start/stop/reset` 接入 ReverseLink；新增 5 个路由（`/api/reverse/probe|probes|tc|stats|master-plan`），总路径数 19→24；`/healthz` 增加 `reverse_stats`；OpenAPI 描述补充反向语义，版本 1.0.0→1.1.0。
+4. **仪表盘**：新增"反向测距"面板（选路/序号/超时/主钟延迟输入、探测与超时重试演练按钮、从钟/TC/主钟统计、最近 12 次探测表）。
+5. **容器化**：Compose 发布 8 个反向 UDP 端口、新增 `reverse-drill` profile 服务；Dockerfile `EXPOSE` 同步；全部端口可用环境变量覆盖（`*_PORT`、`REVERSE_BIND_HOST`、`REVERSE_MASTER_DEFAULT_DELAY_MS`）。
+6. **测试与核验工具**：`tests/test_ptp_codec.py` 增 5 个 Delay 编解码用例；新 `tests/test_reverse.py` 7 个真实 UDP 环回引擎用例；新 `scripts/run_reverse_scenarios.py` 24 项 E2E 断言（仅标准库）。
+
+## 10. 实测结果
+
+### 10.1 自动化测试（真实 asyncio UDP 环回，端口内核分配）
+
+```
+python3 -m unittest discover -s tests
+Ran 28 tests in 4.9s
+OK    # 编解码 13(含新增5) + 正向引擎 8 + 反向引擎 7
+```
+
+反向 7 个引擎用例：R1 全链路+定点修正链、R2 两路同域同标识同序号并发、R3 同路同号在途从钟 409 与 TC 网络级拒绝、R4 同路三个不同序号并发、R5 超时重试且旧回包先于新回包到达被丢弃、R6 外部独立 socket 扮演从钟（工作线程阻塞收包）、R7 reset 清空。
+
+### 10.2 端到端（本机 uvicorn 实跑，HTTP 驱动、UDP 在服务进程内闭环）
+
+```
+python scripts/run_reverse_scenarios.py            -> 24/24 通过, 报告 data/reverse-verify-report.json
+python scripts/run_scenarios.py（正向回归）         -> 35/35 通过, 报告 data/verify-report.json
+```
+
+关键实测数据（最终代码轮）：
+
+| 场景 | 序号 | 实测 | 结论 |
+| --- | --- | --- | --- |
+| R1 基本探测 | 5101 | 主钟 receiveTimestamp 落在探测窗口；TC 驻留修正 24,793~33,872 ns（亚毫秒本地回环）；Delay_Resp 54B，主钟 `020000fffe000001`、请求方 `020000fffe000002/p1` | 全链路与定点修正正确 |
+| R2 两路同号并发 | 5202 | A/B 同 domain/clock/port/seq 并发均 200/ok，`slave_conflict=0`、`tc_delay_req_rejected=0` | 两路隔离、可同号同时探测 |
+| R3 在途冲突 | 5303 | 在途重复请求 **HTTP 409 conflict**；首探测（主钟延迟 500ms）随后正常 ok；`slave_conflict≥1` | 同路同号在途拒绝 |
+| R4 并发异号 | 5401-5403 | 三个序号并发全 ok，本组冲突/拒绝增量为 0 | 同路并发不同序号 |
+| R5 超时重试+陈旧回包 | 5505/7001 | 第一轮 250.03ms 超时（设定 0.25s）；原标识重试 attempt=2、20ms 快速成功；600ms 点旧回包到达：`tc_stale_resp_forwarded=1`、`slave_stale_ignored=1`，新探测 receiveTimestamp 不早于本轮请求时刻 | 旧回包先于新回包到达且不计入新探测 |
+| R6 视图/统计/重置 | 5606 | TC 在途视图含 requester `127.0.0.1:3402` 与驻留；计数恒等式 `收=转+拒` 成立；reset 后统计求和=0、探测记录清零 | 可观测、可复位 |
+
+事件流实测节选（seq=7001，时间正序）：`slave-delay-req(attempt=1,600ms计划)` → `tc-north-delay-req(驻留79,618ns)` → `master-delay-req(实收时刻)` → `slave-timeout(0.250s)` → `master-plan(20ms)` → `slave-delay-req(attempt=2)` → `tc-retry(上一轮归档)` → `tc-north-delay-req(attempt=2)` → `master-delay-resp/receiveTimestamp=实收时刻` → `tc-south-delay-resp(0+驻留→新修正)` → `slave-delay-resp-ok(attempt=2)` →（600ms 点）`master-delay-resp(旧)` → `tc-south-stale-resp` → `slave-stale-drop(无在途探测的迟到旧回包)`。
+
+## 11. 待补项 / 已知限制（反向链路部分）
+
+1. **容器内实跑待复验**：本沙箱无 Docker daemon/binary、无 root；Compose 已通过 YAML 解析校验（4 服务、11 个 UDP 端口映射正确），请在交付环境执行 `docker compose up --build` 与 `docker compose --profile drill run --rm reverse-drill` 留证。
+2. **陈旧判定依赖墙钟单调性与同源时钟**：从钟用 `time.time_ns()` 比较主钟 receiveTimestamp 与本轮请求时刻（5ms 余量）。演练中四端点同进程、同一时钟，判定可靠；跨主机部署需先经 PTP 本身完成时钟同步，否则应改用报文中携带 attempt/非透明 TLV 标识（本演练为保持线格式标准未在 PTP 帧内塞自定义字段）。
+3. **回包关联基于 UDP 地址 + requestingPortIdentity**：适用于单播/回环演练；真实多播 Delay 机制还需端口状态机与对等体表，未实现。
+4. **主钟延迟计划是测试夹具**：`master_reply_delay_ms` 用 `asyncio.sleep` 确定性制造超时/乱序，真实主钟没有该输入；未登记计划的键回落到 `REVERSE_MASTER_DEFAULT_DELAY_MS`（默认 20ms）。
+5. **端口碰撞的外部客户端注意事项**：外部直连 TC 南口的独立 socket 应显式 `bind` 空闲端口（测试已如此处理），避免临时端口与链路内部端点碰撞导致回包被内核投递到他处。
+6. **时间戳为软件钟**：驻留反映 asyncio 调度 + UDP 回环延迟（实测 0.02~0.08ms 基线），非网卡硬件时间戳。
+

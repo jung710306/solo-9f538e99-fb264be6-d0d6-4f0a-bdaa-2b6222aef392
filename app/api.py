@@ -76,6 +76,29 @@ class HexFramesRequest(BaseModel):
     gap_ms: float = Field(20.0, ge=0, le=10000)
 
 
+class ReverseProbeRequest(BaseModel):
+    """从钟反向测距请求: 选一路, 填序号、超时和主钟本次回包延迟。"""
+
+    path_id: str = Field(..., pattern="^(path-a|path-b)$", description="选择 A/B 哪一路出口")
+    sequence_id: int = Field(..., ge=0, le=65535, description="Delay_Req 序号 sequenceId")
+    timeout_s: float = Field(1.0, ge=0.05, le=30.0, description="从钟等待 Delay_Resp 的超时秒数")
+    domain: int = Field(0, ge=0, le=255, description="时钟域 domainNumber")
+    clock_id: str = Field("020000fffe000002", description="请求方从钟 ClockIdentity, 16 位十六进制")
+    source_port: int = Field(1, ge=1, le=65535, description="请求方从钟 sourcePortNumber")
+    master_reply_delay_ms: Optional[float] = Field(
+        None, ge=0, le=60000,
+        description="样例主钟本次回包延迟 ms(按 请求键 登记); 留空沿用已登记计划或全局默认",
+    )
+
+
+class MasterPlanRequest(BaseModel):
+    domain: int = Field(0, ge=0, le=255)
+    clock_id: str = Field("020000fffe000002")
+    source_port: int = Field(1, ge=1, le=65535)
+    sequence_id: int = Field(..., ge=0, le=65535)
+    reply_delay_ms: float = Field(..., ge=0, le=60000)
+
+
 def create_app(settings: Optional[Settings] = None) -> FastAPI:
     settings = settings or Settings.load()
     engine = TransparentClock(settings)
@@ -92,13 +115,16 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         title="PTPv2 双步透明时钟演练台",
         description=(
             "两路软件交换机(PTP TC)驻留时间核对演练。\n\n"
-            "- 真实本地 UDP 收发 Sync / Follow_Up(PTPv2 线格式, 34B 头 + 10B 时间戳)\n"
+            "**正向链路**: 真实本地 UDP 收发 Sync / Follow_Up(PTPv2 线格式, 34B 头 + 10B 时间戳)\n"
             "- 按 **时钟域 + 源端口标识 + 序号** 配对; Follow_Up 可先到; 超时记录缺失\n"
-            "- 每路出口先 Sync 后 Follow_Up; 本路 Sync 入站→发出的驻留加到 Follow_Up 原修正值\n"
-            "- 用 `/api/drill/reorder` 调换入包顺序, 用 `/api/paths/{id}/hold` 暂缓一路出口\n"
-            "- 用 `/api/pairs`、`/api/residence`、`/api/paths/{id}/captured` 查看两路实收与修正值"
+            "- 每路出口先 Sync 后 Follow_Up; 本路 Sync 入站→发出的驻留加到 Follow_Up 原修正值\n\n"
+            "**反向测距链路(Delay_Req/Delay_Resp)**: `POST /api/reverse/probe`\n"
+            "- 样例从钟沿所选出口经本地 UDP 发 Delay_Req(0x1), TC 反向转给样例主钟\n"
+            "- 主钟用实收时刻填 Delay_Resp(0x9) 的 receiveTimestamp, 沿请求 UDP 通道回包\n"
+            "- TC 把 Delay_Req 入站→发往主钟的驻留按 2^-16ns 定点加到 Delay_Resp 原修正值, 只回发起从钟\n"
+            "- 同路同号在途拒绝新请求(409); 两路可同域/同标识/同序号同时探测; 超时可原标识重试, 旧回包判陈旧丢弃"
         ),
-        version="1.0.0",
+        version="1.1.0",
         lifespan=lifespan,
     )
     app.state.engine = engine
@@ -118,6 +144,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
             "service": "ptp-tc-drill",
             "version": app.version,
             "stats": engine.store.stats,
+            "reverse_stats": engine.reverse.stats,
         }
 
     # ------------------------------------------------------------ config
@@ -321,6 +348,72 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(400, f"HEX 解析失败: {exc}")
         return {"ok": True, "sent": sent}
+
+    # ------------------------------------------- 反向测距 Delay_Req/Delay_Resp
+    @app.post("/api/reverse/probe", tags=["反向测距(Delay链路)"])
+    async def reverse_probe(body: ReverseProbeRequest) -> dict[str, Any]:
+        """样例从钟沿所选出口经本地 UDP 发 Delay_Req, 等待 Delay_Resp 或超时。
+
+        - 同路同号在途时返回 409; 两路可用相同域/标识/序号同时探测。
+        - 超时返回 status=timeout(HTTP 200), 可立即用原标识/序号重试;
+          迟到的旧回包由从钟按主钟 receiveTimestamp 判陈旧并丢弃, 不计入新探测。
+        """
+        try:
+            rec = await engine.reverse.probe(
+                path_id=body.path_id,
+                domain=body.domain,
+                clock_id_hex=body.clock_id,
+                source_port=body.source_port,
+                sequence_id=body.sequence_id,
+                timeout_s=body.timeout_s,
+                master_reply_delay_ms=body.master_reply_delay_ms,
+            )
+        except KeyError as exc:
+            raise HTTPException(404, str(exc))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
+        if rec.status == "conflict":
+            return JSONResponse(status_code=409, content={"ok": False, "probe": rec.to_dict()})
+        return {
+            "ok": rec.status == "ok",
+            "probe": rec.to_dict(),
+            "hint": (
+                "按时实收 Delay_Resp; correction 即 TC 补入的 Delay_Req 驻留(2^-16ns 定点)"
+                if rec.status == "ok" else
+                "超时未收到本轮回包; 可用相同 path/domain/clock_id/source_port/sequence_id 立即重试"
+            ),
+        }
+
+    @app.get("/api/reverse/probes", tags=["反向测距(Delay链路)"])
+    async def reverse_probes(
+        limit: int = Query(100, ge=1, le=1000),
+        path_id: Optional[str] = Query(None, pattern="^(path-a|path-b)$"),
+        sequence_id: Optional[int] = Query(None, ge=0, le=65535),
+        status: Optional[str] = Query(None, pattern="^(ok|timeout|conflict|error|running)$"),
+    ) -> dict[str, Any]:
+        recs = engine.reverse.list_records(
+            limit=limit, path_id=path_id, sequence_id=sequence_id, status=status
+        )
+        return {"count": len(recs), "probes": [r.to_dict() for r in recs]}
+
+    @app.get("/api/reverse/tc", tags=["反向测距(Delay链路)"])
+    async def reverse_tc() -> dict[str, Any]:
+        """TC 反向链路视图: 每路在途 Delay_Req(含发起方 UDP 地址、驻留)与历史数量。"""
+        return {"endpoints": engine.reverse.endpoint_info(), "tc": engine.reverse.tc_status()}
+
+    @app.get("/api/reverse/stats", tags=["反向测距(Delay链路)"])
+    async def reverse_stats() -> dict[str, Any]:
+        return {"stats": engine.reverse.stats, "master_plans": engine.reverse.list_plans()}
+
+    @app.post("/api/reverse/master-plan", tags=["反向测距(Delay链路)"])
+    async def reverse_master_plan(body: MasterPlanRequest) -> dict[str, Any]:
+        """单独登记主钟对某请求键的本次回包延迟(不必先发探测)。"""
+        from .ptp import PairKey
+
+        key = PairKey(body.domain, body.clock_id.strip().replace(":", "").lower(),
+                      body.source_port, body.sequence_id)
+        entry = engine.reverse.plan_master_delay(str(key), body.reply_delay_ms)
+        return {"ok": True, "plan": entry.to_dict()}
 
     @app.exception_handler(KeyError)
     async def _key_error_handler(_request, exc: KeyError) -> JSONResponse:  # pragma: no cover

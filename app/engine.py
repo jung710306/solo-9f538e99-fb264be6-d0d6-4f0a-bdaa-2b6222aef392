@@ -33,6 +33,7 @@ from .ptp import (
     parse_message,
     patch_correction,
 )
+from .reverse import ReverseLink
 from .store import PairRecord, Store, perf_now, wall_now
 
 DEFAULT_CLOCK_ID = b"\x02\x00\x00\xff\xfe\x00\x00\x01"
@@ -143,6 +144,7 @@ class TransparentClock:
         self.settings = settings
         self.store = Store(settings)
         self.paths: dict[str, PathRuntime] = {pc.path_id: PathRuntime(pc) for pc in settings.paths}
+        self.reverse = ReverseLink(settings, self.store)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ingress_transport: Optional[asyncio.DatagramTransport] = None
         self._inject_transport: Optional[asyncio.DatagramTransport] = None
@@ -191,6 +193,9 @@ class TransparentClock:
         for rt in self.paths.values():
             rt.worker_task = self._loop.create_task(self._path_worker(rt), name=f"worker-{rt.cfg.path_id}")
 
+        # 5) 反向测距链路(Delay_Req / Delay_Resp): 两路各 从钟/TC/主钟 四个 UDP 端点
+        await self.reverse.start()
+
         self.store.add_event(
             "engine-started",
             "PTPv2 双步透明时钟引擎已启动",
@@ -214,6 +219,7 @@ class TransparentClock:
                 rt.egress_transport.close()
             if rt.sink_transport is not None:
                 rt.sink_transport.close()
+        await self.reverse.stop()
         if self._ingress_transport is not None:
             self._ingress_transport.close()
         if self._inject_transport is not None:
@@ -277,6 +283,7 @@ class TransparentClock:
             rt.last_residence_ns = None
             rt.last_sync_wall = None
             # 注意: held/delay 属于演练控制, 不在 reset 中清除
+        self.reverse.reset()
         self.store.reset()
 
     def _require_path(self, path_id: str) -> PathRuntime:

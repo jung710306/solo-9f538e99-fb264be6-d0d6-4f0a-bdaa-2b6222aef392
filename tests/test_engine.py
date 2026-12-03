@@ -10,7 +10,7 @@ import socket
 import time
 import unittest
 
-from app.config import PathConfig, Settings
+from app.config import PathConfig, ReversePathConfig, Settings
 from app.engine import TransparentClock
 from app.ptp import PairKey, build_follow_up, build_sync
 
@@ -31,6 +31,13 @@ def make_settings(pair_timeout_s: float = 0.5) -> Settings:
             PathConfig("path-a", "A路", "127.0.0.1", 0, 0),
             PathConfig("path-b", "B路", "127.0.0.1", 0, 0),
         ),
+        reverse_bind_host="127.0.0.1",
+        reverse_paths=(
+            ReversePathConfig("path-a", "A路", "127.0.0.1", 0, 0, 0, 0),
+            ReversePathConfig("path-b", "B路", "127.0.0.1", 0, 0, 0, 0),
+        ),
+        reverse_master_default_delay_ms=10.0,
+        reverse_history_keep=100,
     )
 
 

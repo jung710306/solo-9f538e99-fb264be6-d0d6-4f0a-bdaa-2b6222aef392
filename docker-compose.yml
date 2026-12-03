@@ -3,8 +3,9 @@
 # 文档: http://localhost:8000/docs   仪表盘: http://localhost:8000/
 #
 # 可选:
-#   docker compose --profile drill run --rm drill     # 容器内跑完整场景核验(含外部 UDP 客户端)
-#   docker compose --profile test run --rm test       # 跑单元/引擎测试
+#   docker compose --profile drill run --rm drill           # 正向链路场景核验(S1~S5)
+#   docker compose --profile drill run --rm reverse-drill   # 反向测距链路核验(R1~R6)
+#   docker compose --profile test run --rm test             # 跑单元/引擎测试
 
 services:
   ptp-tc:
@@ -13,9 +14,21 @@ services:
     restart: unless-stopped
     ports:
       - "8000:8000"          # FastAPI / /docs / 仪表盘
+      # ---- 正向链路(Sync/Follow_Up) ----
       - "3190:3190/udp"      # PTP 入站(外部 GM/演练脚本可发 Sync/Follow_Up)
       - "3301:3301/udp"      # A 路下游观测口(容器内引擎默认自发自收; 也可供外部抓包/采集)
       - "3302:3302/udp"      # B 路下游观测口
+      # ---- 反向测距链路(Delay_Req/Delay_Resp), 每路四个 UDP 端点 ----
+      # A 路: 从钟南口 3401 / TC 南口 3411 / TC 北口 3421 / 主钟口 3431
+      - "3401:3401/udp"
+      - "3411:3411/udp"
+      - "3421:3421/udp"
+      - "3431:3431/udp"
+      # B 路: 从钟南口 3402 / TC 南口 3422 / TC 北口 3432 / 主钟口 3442
+      - "3402:3402/udp"
+      - "3422:3422/udp"
+      - "3432:3432/udp"
+      - "3442:3442/udp"
     environment:
       HTTP_HOST: "0.0.0.0"
       HTTP_PORT: "8000"
@@ -33,6 +46,17 @@ services:
       SINK_B_PORT: "3302"
       PAIR_TIMEOUT_S: "2.0"
       PAIR_TIMEOUT_ACTION: "drop"   # drop | forward-raw
+      # 反向链路全部在容器内回环通信; 端口已映射到宿主机便于外部抓包/直连
+      REVERSE_BIND_HOST: "0.0.0.0"
+      SLAVE_A_SOUTH_PORT: "3401"
+      TC_A_SOUTH_PORT: "3411"
+      TC_A_NORTH_PORT: "3421"
+      MASTER_A_NORTH_PORT: "3431"
+      SLAVE_B_SOUTH_PORT: "3402"
+      TC_B_SOUTH_PORT: "3422"
+      TC_B_NORTH_PORT: "3432"
+      MASTER_B_NORTH_PORT: "3442"
+      REVERSE_MASTER_DEFAULT_DELAY_MS: "20"
       EVENT_LOG_PATH: "/app/data/events.jsonl"
     volumes:
       - ./data:/app/data
@@ -58,6 +82,20 @@ services:
     volumes:
       - ./data:/app/data
     command: ["python", "scripts/run_scenarios.py"]
+
+  reverse-drill:
+    build: .
+    profiles: ["drill"]
+    container_name: ptp-reverse-drill-runner
+    depends_on:
+      ptp-tc:
+        condition: service_healthy
+    environment:
+      BASE_URL: "http://ptp-tc:8000"
+      REPORT_PATH: "/app/data/reverse-verify-report.json"
+    volumes:
+      - ./data:/app/data
+    command: ["python", "scripts/run_reverse_scenarios.py"]
 
   test:
     build: .

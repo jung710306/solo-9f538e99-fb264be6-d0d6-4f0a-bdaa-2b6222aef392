@@ -1,11 +1,16 @@
 """PTPv2 (IEEE 1588-2008) 报文编解码与配对键。
 
-本演练只实现双步透明时钟(TC)需要的两种报文:
+正向双步透明时钟(TC)演练实现:
   * Sync        messageType = 0x0
   * Follow_Up   messageType = 0x8
 
-报文布局(头 34 字节 + 时间戳体 10 字节 = 44 字节)严格按 PTPv2 固定偏移解析,
-correctionField 为 64 位有符号定点数, 低 16 位为小数, 单位纳秒:
+反向测距链路(Delay 机制)实现:
+  * Delay_Req   messageType = 0x1  (从钟 -> TC -> 主钟, 头 34B + 10B 保留体 = 44B)
+  * Delay_Resp  messageType = 0x9  (主钟 -> TC -> 发起从钟, 头 34B + 10B 时间戳
+                                    + 10B requestingPortIdentity = 54B)
+
+报文布局严格按 PTPv2 固定偏移解析, correctionField 为 64 位有符号定点数,
+低 16 位为小数, 单位纳秒:
     correction_ns = correction_raw / 65536
 """
 
@@ -20,14 +25,26 @@ HEADER_LEN = 34
 TIMESTAMP_BODY_LEN = 10
 SYNC_LEN = HEADER_LEN + TIMESTAMP_BODY_LEN  # 44
 FOLLOW_UP_LEN = SYNC_LEN
+DELAY_REQ_LEN = SYNC_LEN  # Delay_Req: 34B 头 + 10B 保留(0)
+PORT_ID_BODY_LEN = 10  # Delay_Resp 尾部 requestingPortIdentity: ClockIdentity 8B + portNumber 2B
+DELAY_RESP_LEN = HEADER_LEN + TIMESTAMP_BODY_LEN + PORT_ID_BODY_LEN  # 54
 
 MSG_SYNC = 0x0
+MSG_DELAY_REQ = 0x1
 MSG_FOLLOW_UP = 0x8
-MSG_NAMES = {MSG_SYNC: "Sync", MSG_FOLLOW_UP: "Follow_Up"}
+MSG_DELAY_RESP = 0x9
+MSG_NAMES = {
+    MSG_SYNC: "Sync",
+    MSG_DELAY_REQ: "Delay_Req",
+    MSG_FOLLOW_UP: "Follow_Up",
+    MSG_DELAY_RESP: "Delay_Resp",
+}
 
-# controlField (IEEE 1588-2008 Table)
+# controlField (IEEE 1588-2008 Table 21)
 CONTROL_SYNC = 0x00
+CONTROL_DELAY_REQ = 0x01
 CONTROL_FOLLOW_UP = 0x03
+CONTROL_DELAY_RESP = 0x04
 
 # flagField 第一字节 bit1 = twoStepFlag
 FLAG_TWO_STEP = 0x0002
@@ -79,6 +96,9 @@ class PtpMessage:
     log_message_interval: int
     origin_seconds: Optional[int]
     origin_nanos: Optional[int]
+    # Delay_Resp 专用: 尾部 requestingPortIdentity(请求方从钟)
+    request_clock_id: Optional[str] = None
+    request_port: Optional[int] = None
 
     @property
     def origin_timestamp_ns(self) -> Optional[int]:
@@ -112,6 +132,8 @@ class PtpMessage:
                 if self.origin_seconds is not None and self.origin_nanos is not None
                 else None
             ),
+            "request_clock_id": self.request_clock_id,
+            "request_port": self.request_port,
             "hex": self.raw.hex(),
         }
 
@@ -134,6 +156,20 @@ def _pack_timestamp(seconds: int, nanos: int) -> bytes:
     return seconds.to_bytes(6, "big") + struct.pack("!I", nanos)
 
 
+_DEFAULT_LEN = {
+    MSG_SYNC: SYNC_LEN,
+    MSG_FOLLOW_UP: FOLLOW_UP_LEN,
+    MSG_DELAY_REQ: DELAY_REQ_LEN,
+    MSG_DELAY_RESP: DELAY_RESP_LEN,
+}
+_DEFAULT_CONTROL = {
+    MSG_SYNC: CONTROL_SYNC,
+    MSG_FOLLOW_UP: CONTROL_FOLLOW_UP,
+    MSG_DELAY_REQ: CONTROL_DELAY_REQ,
+    MSG_DELAY_RESP: CONTROL_DELAY_RESP,
+}
+
+
 def build_header(
     message_type: int,
     *,
@@ -145,16 +181,18 @@ def build_header(
     flags: int = FLAG_TWO_STEP,
     control_field: int | None = None,
     log_message_interval: int = 0,
-    message_length: int = SYNC_LEN,
+    message_length: int | None = None,
 ) -> bytes:
-    if message_type not in (MSG_SYNC, MSG_FOLLOW_UP):
-        raise PtpError(f"unsupported message type in drill: 0x{message_type:02x}")
+    if message_type not in _DEFAULT_LEN:
+        raise PtpError(f"unsupported PTP message type: 0x{message_type:02x}")
     if len(clock_id) != 8:
         raise PtpError("ClockIdentity must be 8 bytes")
     if not (0 <= domain <= 255 and 0 <= source_port <= 0xFFFF and 0 <= sequence_id <= 0xFFFF):
         raise PtpError("domain/source_port/sequence_id out of range")
+    if message_length is None:
+        message_length = _DEFAULT_LEN[message_type]
     if control_field is None:
-        control_field = CONTROL_SYNC if message_type == MSG_SYNC else CONTROL_FOLLOW_UP
+        control_field = _DEFAULT_CONTROL[message_type]
 
     # correctionField 是有符号 64 位
     correction_raw = int(correction_raw)
@@ -233,8 +271,74 @@ def build_follow_up(
     return header + _pack_timestamp(precise_seconds, precise_nanos)
 
 
+def build_delay_req(
+    *,
+    domain: int = 0,
+    sequence_id: int = 0,
+    clock_id: bytes = b"\x02\x00\x00\xff\xfe\x00\x00\x02",
+    source_port: int = 1,
+    correction_ns: float | int = 0,
+) -> bytes:
+    """构造一帧 PTPv2 Delay_Req(44 字节): 34B 头 + 10B 保留(全 0)。
+
+    头里的 sourcePortIdentity 是发起请求的从钟标识; 报文在链路上不携带
+    socket 地址, 回包通道由 TC/主钟按收包 UDP 地址记录。
+    """
+    header = build_header(
+        MSG_DELAY_REQ,
+        domain=domain,
+        sequence_id=sequence_id,
+        clock_id=clock_id,
+        source_port=source_port,
+        correction_raw=encode_correction_ns(correction_ns),
+        flags=0,  # Delay_Req 不是 twoStep, twoStepFlag 置 0
+        control_field=CONTROL_DELAY_REQ,
+    )
+    return header + b"\x00" * TIMESTAMP_BODY_LEN
+
+
+def build_delay_resp(
+    *,
+    domain: int = 0,
+    sequence_id: int = 0,
+    clock_id: bytes = b"\x02\x00\x00\xff\xfe\x00\x00\x01",
+    source_port: int = 1,
+    receive_seconds: int,
+    receive_nanos: int = 0,
+    request_clock_id: bytes,
+    request_port: int,
+    correction_raw: int = 0,
+) -> bytes:
+    """构造一帧 PTPv2 Delay_Resp(54 字节)。
+
+    头里的 sourcePortIdentity 是主钟; 体前 10B 是 receiveTimestamp(主钟实收
+    Delay_Req 的时刻), 尾 10B 是 requestingPortIdentity(发起请求的从钟)。
+    correctionField 由 TC 在转发时累加驻留定点值。
+    """
+    if len(request_clock_id) != 8:
+        raise PtpError("requesting ClockIdentity must be 8 bytes")
+    if not (0 <= request_port <= 0xFFFF):
+        raise PtpError("requesting sourcePort out of range")
+    header = build_header(
+        MSG_DELAY_RESP,
+        domain=domain,
+        sequence_id=sequence_id,
+        clock_id=clock_id,
+        source_port=source_port,
+        correction_raw=correction_raw,
+        flags=0,
+        control_field=CONTROL_DELAY_RESP,
+    )
+    return (
+        header
+        + _pack_timestamp(receive_seconds, receive_nanos)
+        + request_clock_id
+        + struct.pack("!H", request_port & 0xFFFF)
+    )
+
+
 def parse_message(data: bytes) -> PtpMessage:
-    """解析一帧 Sync/Follow_Up; 长度或版本不对时抛 PtpError。"""
+    """解析一帧 Sync/Delay_Req/Follow_Up/Delay_Resp; 长度或版本不对时抛 PtpError。"""
     if not isinstance(data, (bytes, bytearray)):
         raise PtpError("datagram must be bytes")
     data = bytes(data)
@@ -246,8 +350,8 @@ def parse_message(data: bytes) -> PtpMessage:
     version = data[1]
     if version != PTP_VERSION_2:
         raise PtpError(f"unsupported PTP version: {version}")
-    if message_type not in (MSG_SYNC, MSG_FOLLOW_UP):
-        raise PtpError(f"only Sync/Follow_Up drill frames supported, got type 0x{message_type:02x}")
+    if message_type not in MSG_NAMES:
+        raise PtpError(f"unsupported message type 0x{message_type:02x}")
 
     (message_length,) = struct.unpack_from("!H", data, 2)
     domain = data[4]
@@ -264,6 +368,14 @@ def parse_message(data: bytes) -> PtpMessage:
     if len(data) >= SYNC_LEN:
         origin_seconds = int.from_bytes(data[34:40], "big")
         (origin_nanos,) = struct.unpack_from("!I", data, 40)
+
+    request_clock_id: Optional[str] = None
+    request_port: Optional[int] = None
+    if message_type == MSG_DELAY_RESP:
+        if len(data) < DELAY_RESP_LEN:
+            raise PtpError(f"Delay_Resp frame too short: {len(data)} < {DELAY_RESP_LEN}")
+        request_clock_id = data[44:52].hex()
+        (request_port,) = struct.unpack_from("!H", data, 52)
 
     return PtpMessage(
         raw=data,
@@ -282,6 +394,8 @@ def parse_message(data: bytes) -> PtpMessage:
         log_message_interval=log_message_interval,
         origin_seconds=origin_seconds,
         origin_nanos=origin_nanos,
+        request_clock_id=request_clock_id,
+        request_port=request_port,
     )
 
 

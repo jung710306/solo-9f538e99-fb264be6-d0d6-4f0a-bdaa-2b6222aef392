@@ -151,6 +151,47 @@
     </div>
   </section>
 
+  <!-- 反向测距链路 -->
+  <section class="panel" style="grid-column:1/-1">
+    <h2>反向测距 Delay_Req / Delay_Resp <span class="tag">从钟 → TC → 主钟 → TC → 发起从钟 · 真实本地 UDP</span></h2>
+    <div class="row">
+      <div style="flex:0 0 130px">
+        <label>出口路径</label>
+        <select id="rvPath"><option value="path-a">path-a (A路)</option><option value="path-b">path-b (B路)</option></select>
+      </div>
+      <div style="flex:0 0 130px">
+        <label>序号 seq</label>
+        <input id="rvSeq" type="number" value="6001" min="0" max="65535">
+      </div>
+      <div style="flex:0 0 140px">
+        <label>从钟超时 s</label>
+        <input id="rvTimeout" type="number" value="1" min="0.05" max="30" step="0.05">
+      </div>
+      <div style="flex:0 0 160px">
+        <label>主钟本次回包延迟 ms</label>
+        <input id="rvDelay" type="number" value="20" min="0" max="60000" step="1">
+      </div>
+      <div style="align-self:flex-end"><button class="ok" onclick="reverseProbe()">发起 Delay_Req 探测</button></div>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <button class="danger sm" onclick="reverseTimeoutDemo()">超时重试演练(先 600ms 超时, 再 20ms 重试看旧回包被丢弃)</button>
+      <span class="mut" style="font-size:12px">同路同号在途返回 409; 两路可用相同域/标识/序号同时探测</span>
+    </div>
+    <div class="kv" style="margin-top:10px" id="rvStats"></div>
+    <div class="table-scroll" style="margin-top:10px">
+      <table>
+        <thead><tr>
+          <th>时间(UTC)</th><th>路径</th><th>序号</th><th>轮次</th><th>状态</th><th>耗时 ms</th>
+          <th>主钟延迟 ms</th><th>receiveTimestamp(ns)</th><th>TC驻留修正 ns</th><th>丢弃旧包</th><th>备注</th>
+        </tr></thead>
+        <tbody id="rvBody"><tr><td colspan="11" class="mut">暂无反向探测, 先发起一次 Delay_Req</td></tr></tbody>
+      </table>
+    </div>
+    <div class="note">API: <code>POST /api/reverse/probe</code> · <code>GET /api/reverse/probes</code> ·
+      <code>GET /api/reverse/tc</code> · <code>GET /api/reverse/stats</code> ·
+      <code>POST /api/reverse/master-plan</code></div>
+  </section>
+
   <!-- 两路实收 -->
   <section class="panel">
     <h2>A 路下游实收报文 <span class="tag" id="capAmeta"></span></h2>
@@ -249,6 +290,61 @@ async function setDelay(id) {
   try { await api('POST', `/api/paths/${id}/delay`, { delay_ms: v }); toast(`${id} 延迟设为 ${v} ms`); refreshAll(); }
   catch (e) { toast(e.message, true); }
 }
+// ---------------- 反向测距 ----------------
+async function reverseProbe() {
+  const body = {
+    path_id: $('rvPath').value,
+    sequence_id: Number($('rvSeq').value),
+    timeout_s: Number($('rvTimeout').value || 1),
+    master_reply_ms: undefined,
+    master_reply_delay_ms: Number($('rvDelay').value || 0),
+  };
+  try {
+    const r = await api('POST', '/api/reverse/probe', body);
+    const p = r.probe;
+    if (p.status === 'ok') {
+      toast(`Delay_Resp 实收 seq=${p.sequence_id} 轮次${p.attempt}, TC驻留=${Number(p.residence_ns).toFixed(1)}ns`);
+    } else {
+      toast(`探测 ${p.status}: ${p.note || ''}`, true);
+    }
+  } catch (e) { toast('反向探测失败: ' + e.message, true); }
+  refreshAll();
+}
+async function reverseTimeoutDemo() {
+  const path = $('rvPath').value; const seq = Number($('rvSeq').value);
+  try {
+    const r1 = await api('POST', '/api/reverse/probe', { path_id: path, sequence_id: seq, timeout_s: 0.25, master_reply_delay_ms: 600 });
+    toast(`第一轮: ${r1.probe.status}(耗时 ${r1.probe.elapsed_ms}ms), 立即原序号重试…`, true);
+    const r2 = await api('POST', '/api/reverse/probe', { path_id: path, sequence_id: seq, timeout_s: 2, master_reply_delay_ms: 20 });
+    toast(`重试: ${r2.probe.status} 轮次${r2.probe.attempt}; 旧回包随后到达将被丢弃`);
+  } catch (e) { toast('超时演练失败: ' + e.message, true); }
+  refreshAll();
+  setTimeout(refreshAll, 700);
+}
+async function loadReverse() {
+  try {
+    const [pr, st] = await Promise.all([api('GET', '/api/reverse/probes?limit=12'), api('GET', '/api/reverse/stats')]);
+    const s = st.stats;
+    $('rvStats').innerHTML =
+      `<span class="k">从钟</span><span class="mono">探测 ${s.slave_probes} · 成功 <b class="ok-text">${s.slave_ok}</b> · 超时 <b class="bad-text">${s.slave_timeout}</b> · 在途冲突 409×${s.slave_conflict} · 丢弃旧包 ${s.slave_stale_ignored}</span>` +
+      `<span class="k">TC</span><span class="mono">收 Delay_Req ${s.tc_delay_req_received}(转 ${s.tc_delay_req_forwarded}/拒 ${s.tc_delay_req_rejected}) · 回 Delay_Resp ${s.tc_delay_resp_forwarded} · 陈旧转发 ${s.tc_stale_resp_forwarded}</span>` +
+      `<span class="k">主钟</span><span class="mono">收 ${s.master_delay_req_received} · 发 ${s.master_delay_resp_sent} · 命中延迟计划 ${s.master_plan_hits}</span>`;
+    $('rvBody').innerHTML = pr.probes.length ? pr.probes.map(p => `
+      <tr>
+        <td class="mono">${(p.finished_wall || p.sent_wall || '').replace('T',' ').replace('Z','')}</td>
+        <td class="mono">${p.path_id}</td>
+        <td class="mono">${p.sequence_id}</td>
+        <td class="mono">${p.attempt}</td>
+        <td><span class="badge ${p.status === 'ok' ? 'b-paired' : (p.status === 'timeout' ? 'b-timeout' : 'b-pending')}">${p.status}</span></td>
+        <td class="mono">${p.elapsed_ms == null ? '—' : p.elapsed_ms}</td>
+        <td class="mono">${p.master_reply_delay_ms}</td>
+        <td class="mono wrap">${p.receive_timestamp_ns == null ? '—' : p.receive_timestamp_ns}</td>
+        <td class="mono ok-text">${p.residence_ns == null ? '—' : Number(p.residence_ns).toFixed(3)}</td>
+        <td class="mono ${p.stale_ignored > 0 ? 'bad-text' : ''}">${p.stale_ignored}</td>
+        <td class="wrap mut">${esc(p.note || '')}</td>
+      </tr>`).join('') : '<tr><td colspan="11" class="mut">暂无反向探测</td></tr>';
+  } catch (e) { /* 轮询静默 */ }
+}
 function badge(status) {
   const map = { paired: 'b-paired', timeout: 'b-timeout', pending: 'b-pending', 'awaiting-follow': 'b-awaiting-follow', 'awaiting-sync': 'b-awaiting-sync' };
   return `<span class="badge ${map[status] || 'b-pending'}">${status}</span>`;
@@ -330,7 +426,7 @@ async function loadStats() {
 
 async function refreshAll() {
   try {
-    await Promise.all([loadStats(), loadPaths(), loadResidence(), loadCaptured('path-a','capA','capAmeta'), loadCaptured('path-b','capB','capBmeta'), loadEvents()]);
+    await Promise.all([loadStats(), loadPaths(), loadResidence(), loadCaptured('path-a','capA','capAmeta'), loadCaptured('path-b','capB','capBmeta'), loadEvents(), loadReverse()]);
   } catch (e) { /* 轮询失败静默, toast 已在操作时处理 */ }
 }
 let timer = null;
